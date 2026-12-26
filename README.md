@@ -198,7 +198,7 @@ MAPPING = {'funasr': 'D:\\Temp\\FunASR\\FunASR\\funasr'}
 
 - **双击没反应 / “python 不是内部或外部命令” / `ERROR: Python 3.10 - 3.13 is required`**：未装受支持的 Python。装 3.10–3.13 并勾选 *Add Python to PATH*；启动器会依次尝试 `py -3.11` / `py -3.10` / `py -3.12` / `py -3.13`，即使 PATH 里的版本不同也能正常建环境。
 - **首次启动特别慢**：正在装 PyTorch CUDA 版与下载模型，属正常，仅一次。
-- **CUDA / 显存报错**：会自动回退 CPU；需要 GPU 请更新 N 卡驱动到 R570 以上。
+- **CUDA / 显存报错**：显存不足时程序会卸载模型并提示重试。可关闭说话人分离，或运行 `webui.bat cpu` 安装并使用 CPU 版。使用 GPU 时请检查驱动版本。
 - **有 N 卡却装成了 CPU 版**：启动器按 `nvidia-smi` 是否在 PATH 判断；删掉 `venv/` 后运行 `webui.bat gpu` 重装即可。
 - **端口 7860 被占用**：`python webui.py --port 7861` 换端口。
 - **首次装到一半断网 / 手滑关了窗口**：直接再双击一次 `webui.bat`，启动器会**自动续装**，已装的包不会重下；`venv/.installed-GPU` 或 `.installed-CPU` 出现才算装好。只有当 `venv/` 本身已损坏（例如文件被安全软件拦截）时，才需要删掉整个 `venv/` 重新双击。
@@ -254,3 +254,4 @@ FunASR 本身生态里 WebUI 方案不少，本项目**不是"又造一个"**，
 | 其它 Python 依赖 | PyPI | 各自许可 |
 
 > 上游 FunASR 明确声明「源码 MIT，**预训练模型权重单独授权**」。本仓库与 Release ZIP **不分发任何模型文件**，模型由首次运行时自动下载；商用前请自行核对对应模型卡的许可条款。
+

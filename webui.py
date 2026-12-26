@@ -7,10 +7,12 @@
 """
 
 import gc
-import json
 import os
+import threading
 import time
 import traceback
+import uuid
+from functools import wraps
 import zipfile
 
 # --- 固定工作目录到脚本所在目录 ---
@@ -75,9 +77,11 @@ def _ms_cache(repo_id: str) -> str:
     注: ModelScope 缓存实际在 <repo>/snapshots/<commit>/ 子目录,
     父目录只有 snapshots/ 文件夹, 没有 configuration.json, 必须指到子目录.
     """
+    cache_root = os.environ.get("MODELSCOPE_CACHE") or os.path.join(
+        os.path.expanduser("~"), ".cache", "modelscope"
+    )
     cache_dir = os.path.join(
-        os.path.expanduser("~"), ".cache", "modelscope", "models",
-        repo_id.replace("/", "--"),
+        os.path.expanduser(cache_root), "models", repo_id.replace("/", "--")
     )
     snap_dir = os.path.join(cache_dir, "snapshots")
     if os.path.isdir(snap_dir):
@@ -86,7 +90,9 @@ def _ms_cache(repo_id: str) -> str:
             if os.path.isdir(os.path.join(snap_dir, d))
         ]
         if subs:
-            return os.path.join(snap_dir, subs[0])
+            return os.path.join(snap_dir, max(
+                subs, key=lambda d: os.path.getmtime(os.path.join(snap_dir, d))
+            ))
     return repo_id
 
 
@@ -101,6 +107,15 @@ MODEL_CHOICES = {
 }
 
 _loaded = {"key": None, "model": None}
+_model_lock = threading.RLock()
+
+
+def _with_model_lock(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _model_lock:
+            return fn(*args, **kwargs)
+    return wrapped
 
 # SRT 导出目录
 OUTPUT_DIR = os.path.join(SCRIPT_DIR, "outputs")
@@ -127,7 +142,7 @@ def _audio_duration_ms(path: str) -> int:
         return 0
 
 
-def build_srt(results, model_key: str) -> str:
+def build_srt(results, model_key: str, audio_path: str = "") -> str:
     """从 generate 结果构建 SRT 字幕文本 (句子级时间戳优先, 否则退化为单条)"""
     lines = []
     idx = 1
@@ -156,7 +171,7 @@ def build_srt(results, model_key: str) -> str:
             if ts:
                 start, end = int(ts[0][0]), int(ts[-1][1])
             else:
-                start, end = 0, _audio_duration_ms(res.get("key") or "")
+                start, end = 0, _audio_duration_ms(audio_path or res.get("key") or "")
             lines.append(f"{idx}\n{ms_to_srt_time(start)} --> {ms_to_srt_time(end)}\n{text}\n")
             idx += 1
     return "\n".join(lines)
@@ -210,9 +225,17 @@ def vram_info() -> str:
     return f"{torch.cuda.get_device_name(0)} | 显存 {used:.2f} / {total / 1024**3:.2f} GB"
 
 
+def _model_signature(model_key: str, use_vad: bool, use_spk: bool):
+    return model_key, bool(use_vad), bool(use_spk)
+
+
+@_with_model_lock
 def load_model(model_key: str, use_vad: bool, use_spk: bool):
     """加载模型; 切换时卸载旧模型释放显存"""
-    if _loaded["key"] == model_key and _loaded["model"] is not None:
+    if model_key not in MODEL_CHOICES:
+        return "请选择模型"
+    signature = _model_signature(model_key, use_vad, use_spk)
+    if _loaded["key"] == signature and _loaded["model"] is not None:
         return f"模型已就绪: {model_key}"
 
     # 卸载旧模型
@@ -236,7 +259,7 @@ def load_model(model_key: str, use_vad: bool, use_spk: bool):
 
     try:
         _loaded["model"] = AutoModel(**kwargs)
-        _loaded["key"] = model_key
+        _loaded["key"] = signature
         return f"已加载: {model_key}\n{device_info(cfg)}"
     except Exception as e:
         _loaded["key"] = None
@@ -289,6 +312,7 @@ def format_detail(model_key, cfg, audio_path, elapsed, srt_text, srt_path, txt_p
     return "\n".join(lines)
 
 
+@_with_model_lock
 def unload_model():
     if _loaded["model"] is not None:
         del _loaded["model"]
@@ -300,44 +324,54 @@ def unload_model():
     return "已卸载模型"
 
 
+@_with_model_lock
+def loaded_model_status():
+    if _loaded["model"] is None:
+        return "模型未加载，可加载模型或直接识别"
+    key, vad, spk = _loaded["key"]
+    return f"已加载: {key} | VAD: {vad} | 说话人分离: {spk}"
+
+
+@_with_model_lock
+def _run_inference(audio_path, model_key, use_vad, use_spk):
+    if _loaded["key"] != _model_signature(model_key, use_vad, use_spk) or _loaded["model"] is None:
+        msg = load_model(model_key, use_vad, use_spk)
+        if _loaded["model"] is None:
+            raise RuntimeError(msg)
+    kwargs = {
+        "input": str(audio_path),
+        "batch_size_s": 300,
+        "sentence_timestamp": True,
+    }
+    if model_key.startswith("SenseVoice"):
+        kwargs.update(language="auto", use_itn=True, merge_vad=bool(use_vad),
+                      merge_length_s=15)
+    try:
+        results = _loaded["model"].generate(**kwargs)
+    except torch.cuda.OutOfMemoryError:
+        unload_model()
+        raise
+    texts = []
+    for res in results:
+        text = res.get("text", "")
+        if model_key.startswith("SenseVoice"):
+            text = rich_transcription_postprocess(text)
+        texts.append(text)
+    return results, "\n".join(texts)
+
+
 def transcribe(audio_path, model_key, use_vad, use_spk):
     if not audio_path:
         return "请先上传或录制音频", "", "", None, None
     if model_key not in MODEL_CHOICES:
         return "请选择模型", "", "", None, None
 
-    # 模型未加载则先加载
-    if _loaded["key"] != model_key or _loaded["model"] is None:
-        msg = load_model(model_key, use_vad, use_spk)
-        if _loaded["model"] is None:
-            return msg, "", "", None, None
-
     t0 = time.time()
     try:
-        kwargs = {
-            "input": audio_path,
-            "batch_size_s": 300,
-            "sentence_timestamp": True,  # 逐句时间戳 -> SRT 字幕
-        }
         cfg = MODEL_CHOICES[model_key]
-        if model_key.startswith("SenseVoice"):
-            kwargs["language"] = "auto"
-            kwargs["use_itn"] = True
-            kwargs["merge_vad"] = bool(use_vad)
-            kwargs["merge_length_s"] = 15
-
-        results = _loaded["model"].generate(**kwargs)
-
-        texts = []
-        for res in results:
-            text = res.get("text", "")
-            if model_key.startswith("SenseVoice"):
-                text = rich_transcription_postprocess(text)
-            texts.append(text)
-
+        results, result_text = _run_inference(audio_path, model_key, use_vad, use_spk)
         elapsed = time.time() - t0
-        result_text = "\n".join(texts)
-        srt_text = build_srt(results, model_key)
+        srt_text = build_srt(results, model_key, audio_path)
         srt_path = save_srt(srt_text, audio_path)
         txt_path = save_txt(result_text, audio_path)
         detail = format_detail(
@@ -345,7 +379,6 @@ def transcribe(audio_path, model_key, use_vad, use_spk):
         )
         return result_text, srt_text, detail, _dl(srt_path), _dl(txt_path)
     except torch.cuda.OutOfMemoryError:
-        unload_model()
         return (
             "显存不足 (OOM)! 已自动卸载模型。建议关闭说话人分离后重试。",
             "",
@@ -378,13 +411,6 @@ def batch_transcribe(file_list, model_key, use_vad, use_spk):
     if model_key not in MODEL_CHOICES:
         yield "请选择模型", "", "", None
         return
-
-    # 模型未加载则先加载
-    if _loaded["key"] != model_key or _loaded["model"] is None:
-        msg = load_model(model_key, use_vad, use_spk)
-        if _loaded["model"] is None:
-            yield msg, "", "", None
-            return
 
     # 过滤音频文件
     audio_files = [
@@ -427,32 +453,12 @@ def batch_transcribe(file_list, model_key, use_vad, use_spk):
 
         t0 = time.time()
         try:
-            kwargs = {
-                "input": str(audio_path),
-                "batch_size_s": 300,
-                "sentence_timestamp": True,
-            }
-            if model_key.startswith("SenseVoice"):
-                kwargs["language"] = "auto"
-                kwargs["use_itn"] = True
-                kwargs["merge_vad"] = bool(use_vad)
-                kwargs["merge_length_s"] = 15
-
-            results = _loaded["model"].generate(**kwargs)
-
-            texts = []
-            for res in results:
-                text = res.get("text", "")
-                if model_key.startswith("SenseVoice"):
-                    text = rich_transcription_postprocess(text)
-                texts.append(text)
-
+            results, file_text = _run_inference(audio_path, model_key, use_vad, use_spk)
             elapsed = time.time() - t0
-            file_text = "\n".join(texts)
             all_texts.append(file_text)
 
             # SRT + TXT
-            srt_text = build_srt(results, model_key)
+            srt_text = build_srt(results, model_key, str(audio_path))
             srt_path = save_srt(srt_text, str(audio_path))
             if srt_path:
                 srt_files.append(srt_path)
@@ -466,7 +472,6 @@ def batch_transcribe(file_list, model_key, use_vad, use_spk):
                 f" | 字幕 {_srt_segments(srt_text)} 句"
             )
         except torch.cuda.OutOfMemoryError:
-            unload_model()
             all_texts.append("显存不足 (OOM)! 已自动卸载模型, 后续文件跳过。")
             all_details.append(f"❌ [{i + 1}/{total}] {fname}: OOM, 已中止")
             # 推送 OOM 状态后终止
@@ -507,7 +512,7 @@ def batch_transcribe(file_list, model_key, use_vad, use_spk):
             download_path = all_export_files[0]
             srt_summary = f"已生成 {len(srt_files)} 个 SRT + {len(txt_files)} 个 TXT 文件"
         else:
-            zip_name = f"batch_results_{int(time.time())}.zip"
+            zip_name = f"batch_results_{uuid.uuid4().hex}.zip"
             zip_path = os.path.join(OUTPUT_DIR, zip_name)
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 for f in all_export_files:
@@ -583,7 +588,7 @@ def build_app():
                         batch_detail = gr.Textbox(label="详细信息 (逐文件指标)", lines=8, interactive=False)
 
         model_dd.change(
-            fn=lambda: "模型未加载, 点【加载/切换模型】或直接识别",
+            fn=loaded_model_status,
             outputs=model_status,
         )
         load_btn.click(fn=load_model, inputs=[model_dd, use_vad, use_spk], outputs=model_status)
@@ -611,3 +616,4 @@ if __name__ == "__main__":
 
     app = build_app()
     app.launch(server_name=args.host, server_port=args.port, inbrowser=True)
+
